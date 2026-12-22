@@ -10,7 +10,7 @@ use crate::{finish, Dir};
 use rayon::prelude::*;
 use std::{
     fs::File,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -25,7 +25,7 @@ const DATA: u64 = 0x80;
 /// all recurse once per level. Real trees stay far shallower: most programs, Explorer included, stop
 /// at MAX_PATH (260 characters, about 130 levels), and a 32767-character long path averages 64
 /// characters per name at this depth. Building and dropping 512 levels takes under 450 KiB of stack
-/// in a debug build (under 200 KiB optimized), less than half the CLI's 1 MiB main thread on Windows.
+/// in a debug build (under 200 KiB optimized), less than half the 1 MiB main thread on Windows, where the window shows and drops the tree.
 const MAX_DEPTH: usize = 512;
 
 /// What one record contributes; extension records (`base` set) belong to their base record.
@@ -98,20 +98,6 @@ pub fn scan(device: &Path, root: PathBuf) -> io::Result<Dir> {
     let named = nodes.iter().flatten().filter(|p| p.name.is_some()).count() as u64;
     tree.errors = named.saturating_sub(1 + reached);
     Ok(tree)
-}
-
-/// Copies the raw $MFT records of `device` to `out`, for offline analysis. Returns the bytes written.
-pub fn dump(device: &Path, out: &Path) -> io::Result<u64> {
-    let file = File::open(device)?;
-    let (_, extents) = layout(&file)?;
-    let mut target = io::BufWriter::new(File::create(out)?);
-    let mut written = 0;
-    read_extents(&file, &extents, |buf| {
-        written += buf.len() as u64;
-        target.write_all(buf)
-    })?;
-    target.flush()?;
-    Ok(written)
 }
 
 /// Record size and byte extents of the MFT in a volume, an NTFS image, or a raw $MFT export.
@@ -572,7 +558,7 @@ mod tests {
 
     #[test]
     fn depth_cap_stops_a_crafted_folder_chain() {
-        // 100k folders each inside the previous one, built on the 1 MiB stack the CLI scans on under Windows.
+        // 100k folders each inside the previous one, built on a 1 MiB stack, the size of the window's main thread under Windows.
         let n = 100_000;
         let folder = |i: usize| Piece { base: None, name: Some((i - 1, "d".to_string())), dir: true, size: 0, allocated: 0 };
         let nodes: Vec<Option<Piece>> = (0..ROOT + n).map(|i| (i >= ROOT).then(|| folder(i))).collect();

@@ -1,14 +1,18 @@
-//! Disk usage scanning shared by the `treespace` CLI and the `treespace-gui` window.
+//! Disk usage scanning behind the `treespace` window.
 
 pub mod mft;
 
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
-    collections::BinaryHeap,
-    fs, io,
+    collections::{BinaryHeap, HashMap, HashSet},
+    fs::{self, File},
+    hash::Hash,
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub struct Dir {
@@ -139,7 +143,7 @@ fn finish(dir: &mut Dir) {
 }
 
 /// The raw volume to read the MFT from: a drive root on Windows, or an NTFS image/device file anywhere.
-pub fn volume(path: &Path) -> Option<PathBuf> {
+fn volume(path: &Path) -> Option<PathBuf> {
     if !path.is_dir() {
         return Some(path.to_path_buf());
     }
@@ -214,6 +218,8 @@ pub struct LargeFile {
     pub path: PathBuf,
     pub size: u64,
     pub allocated: u64,
+    /// Modification date, read by `duplicates` before the content: a later one means the file changed since.
+    pub modified: Option<SystemTime>,
 }
 
 /// What the Types and Largest tabs show for a folder and all its subfolders.
@@ -225,9 +231,10 @@ pub struct Breakdown {
 }
 
 /// One parallel walk of `path` and all its subfolders: totals per extension and the `largest`
-/// biggest files (kept in a bounded heap, so memory does not grow with the folder).
-pub fn breakdown(path: &Path, largest: usize) -> Breakdown {
-    let part = walk_part(path, largest);
+/// biggest files (kept in a bounded heap, so memory does not grow with the folder). Setting `cancel`
+/// ends the walk early with partial totals.
+pub fn breakdown(path: &Path, largest: usize, cancel: &AtomicBool) -> Breakdown {
+    let part = walk_part(path, largest, cancel);
     let mut types: Vec<TypeStat> = part
         .types
         .into_iter()
@@ -235,7 +242,7 @@ pub fn breakdown(path: &Path, largest: usize) -> Breakdown {
         .collect();
     types.sort_unstable_by(|a, b| b.allocated.cmp(&a.allocated).then_with(|| a.ext.cmp(&b.ext)));
     // Ascending order of Reverse(..) is descending by size on disk.
-    let largest = part.largest.into_sorted_vec().into_iter().map(|Reverse((allocated, size, path))| LargeFile { path, size, allocated }).collect();
+    let largest = part.largest.into_sorted_vec().into_iter().map(|Reverse((allocated, size, path))| LargeFile { path, size, allocated, modified: None }).collect();
     Breakdown { types, largest }
 }
 
@@ -274,8 +281,11 @@ impl Part {
     }
 }
 
-fn walk_part(path: &Path, keep: usize) -> Part {
+fn walk_part(path: &Path, keep: usize, cancel: &AtomicBool) -> Part {
     let (mut part, mut subdirs) = (Part::new(keep), Vec::new());
+    if cancel.load(Ordering::Relaxed) {
+        return part;
+    }
     entries(path, true, |entry| match entry.name {
         Some(name) if entry.dir => subdirs.push(path.join(name)),
         Some(name) => {
@@ -286,8 +296,228 @@ fn walk_part(path: &Path, keep: usize) -> Part {
         }
         None => {}
     });
-    let below = subdirs.par_iter().map(|dir| walk_part(dir, keep)).reduce(|| Part::new(keep), Part::merge);
+    let below = subdirs.par_iter().map(|dir| walk_part(dir, keep, cancel)).reduce(|| Part::new(keep), Part::merge);
     part.merge(below)
+}
+
+/// Lets another thread follow and stop a running `duplicates`.
+#[derive(Default)]
+pub struct Progress {
+    /// Set to stop: `duplicates` then soon returns what it found so far.
+    pub cancel: AtomicBool,
+    /// 0: listing the files, 1: telling hard links apart (counts files), 2: signatures, 3: whole files (count bytes).
+    stage: AtomicU8,
+    /// Done and to do in the current stage.
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+impl Progress {
+    /// For a folder of about `files` files (a scan's count), which the listing step then counts up to.
+    pub fn listing(files: u64) -> Self {
+        let progress = Self::default();
+        progress.total.store(files, Ordering::Relaxed);
+        progress
+    }
+
+    /// What the search is doing, and (done, total) of its current step when the total is known.
+    pub fn status(&self) -> (String, Option<(u64, u64)>) {
+        let (done, total) = (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed));
+        let text = match self.stage.load(Ordering::Relaxed) {
+            0 => format!("1/4 listing the files, {done} of {total}"),
+            1 => format!("2/4 telling hard links apart, {done} of {total} files"),
+            2 => format!("3/4 reading the start and end of each file, {} of {}", human(done), human(total)),
+            _ => format!("4/4 reading whole files, {} of {}", human(done), human(total)),
+        };
+        (text, (total > 0).then_some((done, total)))
+    }
+
+    fn next(&self, stage: u8, total: u64) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        self.stage.store(stage, Ordering::Relaxed);
+    }
+
+    fn add(&self, n: u64) {
+        self.done.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Groups of identical files under `path` (with `same_name` / `same_date`, also sharing their name or
+/// modification date), and how many candidates could not be read. Each group holds two files or more in
+/// path order, groups come most space wasted on disk first. Hard links to one file count once.
+pub fn duplicates(path: &Path, same_name: bool, same_date: bool, progress: &Progress) -> (Vec<Vec<LargeFile>>, u64) {
+    let errors = AtomicU64::new(0);
+    // Only files of the same size (and name) can match: no other file is ever opened.
+    let mut by_size: HashMap<(u64, Option<String>), Vec<LargeFile>> = HashMap::new();
+    for file in on_disk(path, progress) {
+        // Case-insensitive, like Windows names.
+        let name = same_name.then(|| file.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase());
+        by_size.entry((file.size, name)).or_default().push(file);
+    }
+    let candidates = by_size.into_values().filter(|group| group.len() > 1).map(|mut group| {
+        group.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        group
+    });
+    let candidates: Vec<Vec<LargeFile>> = candidates.collect();
+    progress.next(1, candidates.iter().map(|group| group.len() as u64).sum());
+    let groups = distinct(candidates, &errors, progress);
+    // The signature reads 8 KiB at most and tells most same-size files apart; the full hash settles the rest.
+    let bytes = |groups: &[Vec<LargeFile>], each: fn(u64) -> u64| groups.iter().flatten().map(|file| each(file.size)).sum();
+    progress.next(2, bytes(&groups, |size| size.min(2 * SIGNATURE_BLOCK)));
+    let groups = refine(groups, &errors, &progress.cancel, |file| {
+        let mut f = File::open(&file.path)?;
+        let mut hash = Sha256::new();
+        feed(&mut hash, &mut f, SIGNATURE_BLOCK, progress)?;
+        f.seek(SeekFrom::Start(file.size.saturating_sub(SIGNATURE_BLOCK).max(SIGNATURE_BLOCK)))?;
+        feed(&mut hash, &mut f, SIGNATURE_BLOCK, progress)?;
+        Ok((same_date.then_some(file.modified), <[u8; 32]>::from(hash.finalize())))
+    });
+    // The signature already covers every byte of files this small.
+    let (small, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|group| group[0].size <= 2 * SIGNATURE_BLOCK);
+    progress.next(3, bytes(&groups, |size| size));
+    let full = || {
+        refine(groups, &errors, &progress.cancel, |file| {
+            let mut hash = Sha256::new();
+            feed(&mut hash, File::open(&file.path)?, u64::MAX, progress)?;
+            Ok(<[u8; 32]>::from(hash.finalize()))
+        })
+    };
+    // Two whole files at a time: one per core would keep a hard disk seeking between them, and two
+    // hashing threads (SHA instructions, about 2 GB/s each) keep up with an NVMe drive.
+    let mut groups = match rayon::ThreadPoolBuilder::new().num_threads(2).build() {
+        Ok(pool) => pool.install(full),
+        Err(_) => full(),
+    };
+    groups.extend(small);
+    groups.sort_unstable_by(|a, b| wasted(b).cmp(&wasted(a)).then_with(|| a[0].path.cmp(&b[0].path)));
+    (groups, errors.into_inner())
+}
+
+/// Space on disk that deleting all but one file of a `duplicates` group would free.
+pub fn wasted(group: &[LargeFile]) -> u64 {
+    group[0].allocated * (group.len() as u64 - 1)
+}
+
+/// Bytes hashed at each end of a file for its signature.
+const SIGNATURE_BLOCK: u64 = 4096;
+
+/// Every non-empty file under `path` that takes space on disk. Allocated 0 is a cloud-only OneDrive file
+/// (reading it downloads it) or one stored inside its MFT record (deleting it frees nothing).
+// shortcut: holds every such path in memory (about 100 bytes each), add a size-only first pass if whole-drive scans run short.
+fn on_disk(path: &Path, progress: &Progress) -> Vec<LargeFile> {
+    let (mut out, mut subdirs) = (Vec::new(), Vec::new());
+    if progress.cancel.load(Ordering::Relaxed) {
+        return out;
+    }
+    // Every file counts towards the listing step, like in the scan's total, kept or not.
+    let mut listed = 0;
+    entries(path, true, |entry| match entry.name {
+        Some(name) if entry.dir => subdirs.push(path.join(name)),
+        Some(name) => {
+            listed += 1;
+            if entry.size > 0 && entry.allocated > 0 {
+                out.push(LargeFile { path: path.join(name), size: entry.size, allocated: entry.allocated, modified: None });
+            }
+        }
+        None => {}
+    });
+    progress.add(listed);
+    out.par_extend(subdirs.par_iter().flat_map_iter(|dir| on_disk(dir, progress)));
+    out
+}
+
+/// Keeps one path per file in each group (hard links share their content, but deleting one frees nothing)
+/// and notes its modification date.
+fn distinct(groups: Vec<Vec<LargeFile>>, errors: &AtomicU64, progress: &Progress) -> Vec<Vec<LargeFile>> {
+    groups
+        .into_par_iter()
+        .filter(|_| !progress.cancel.load(Ordering::Relaxed))
+        .filter_map(|group| {
+            progress.add(group.len() as u64);
+            let mut seen = HashSet::new();
+            let group: Vec<LargeFile> = group
+                .into_iter()
+                .filter_map(|file| match identity(&file.path) {
+                    Ok((id, modified)) => seen.insert(id).then_some(LargeFile { modified: Some(modified), ..file }),
+                    Err(_) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                })
+                .collect();
+            (group.len() > 1).then_some(group)
+        })
+        .collect()
+}
+
+/// Splits each group by `key`, keeping the parts that still hold two files or more (in their order).
+fn refine<K: Hash + Eq + Send>(
+    groups: Vec<Vec<LargeFile>>,
+    errors: &AtomicU64,
+    cancel: &AtomicBool,
+    key: impl Fn(&LargeFile) -> io::Result<K> + Sync,
+) -> Vec<Vec<LargeFile>> {
+    groups
+        .into_par_iter()
+        .flat_map_iter(|group| {
+            let keyed: Vec<(K, LargeFile)> = group
+                .into_par_iter()
+                .filter(|_| !cancel.load(Ordering::Relaxed))
+                .filter_map(|file| match key(&file) {
+                    Ok(k) => Some((k, file)),
+                    Err(_) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                })
+                .collect();
+            let mut parts: HashMap<K, Vec<LargeFile>> = HashMap::new();
+            for (k, file) in keyed {
+                parts.entry(k).or_default().push(file);
+            }
+            parts.into_values().filter(|part| part.len() > 1)
+        })
+        .collect()
+}
+
+/// Hashes up to `limit` more bytes of `reader`, counting them in `progress`; fails once it is cancelled.
+fn feed(hash: &mut Sha256, reader: impl Read, limit: u64, progress: &Progress) -> io::Result<()> {
+    let (mut reader, mut buf) = (reader.take(limit), vec![0; limit.min(1 << 18) as usize]);
+    loop {
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match reader.read(&mut buf)? {
+            0 => return Ok(()),
+            n => {
+                hash.update(&buf[..n]);
+                progress.add(n as u64);
+            }
+        }
+    }
+}
+
+/// What tells hard links apart from copies (the volume and the file's number on it), and the modification date.
+#[cfg(windows)]
+fn identity(path: &Path) -> io::Result<((u64, u64), SystemTime)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let file = File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for the whole call and `info` is a writable struct of the expected type.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let id = (info.dwVolumeSerialNumber as u64, (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64);
+    Ok((id, file.metadata()?.modified()?))
+}
+
+#[cfg(unix)]
+fn identity(path: &Path) -> io::Result<((u64, u64), SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path)?;
+    Ok(((meta.dev(), meta.ino()), meta.modified()?))
 }
 
 /// One directory entry reported by `entries`.
@@ -477,9 +707,11 @@ mod tests {
         fs::write(root.join("d.bin"), [0u8; 5]).unwrap();
         fs::write(root.join("README"), [0u8; 3]).unwrap();
 
-        let found = breakdown(&root, 2);
+        let found = breakdown(&root, 2, &AtomicBool::new(false));
+        let stopped = breakdown(&root, 2, &AtomicBool::new(true));
         fs::remove_dir_all(&root).unwrap();
 
+        assert!(stopped.types.is_empty(), "a cancelled walk reads nothing");
         let rows: Vec<(&str, u64, u64)> = found.types.iter().map(|t| (t.ext.as_str(), t.files, t.size)).collect();
         assert_eq!(rows[0], ("txt", 3, 31), "most space first: {rows:?}");
         assert!(rows.contains(&("bin", 1, 5)) && rows.contains(&("(none)", 1, 3)), "{rows:?}");
@@ -501,11 +733,82 @@ mod tests {
             fs::write(root.join(name), vec![1u8; kib * 1024]).unwrap();
         }
 
-        let found = breakdown(&root, 3);
+        let found = breakdown(&root, 3, &AtomicBool::new(false));
         fs::remove_dir_all(&root).unwrap();
 
         let names: Vec<_> = found.largest.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["b.bin", "c.bin", "a.bin"]);
+    }
+
+    #[test]
+    fn duplicates_match_content_and_count_hard_links_once() {
+        let root = env::temp_dir().join(format!("treespace-dupes-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["a", "b", "c"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let content = [7u8; 10_000];
+        let mut other = content;
+        other[5000] = 0; // same size, first and last 4 KiB: only the full hash tells it apart
+        for (name, bytes) in [("a/one.bin", &content), ("b/copy.bin", &content), ("c/one.bin", &content), ("other.bin", &other), ("diff.bin", &[8u8; 10_000])] {
+            fs::write(root.join(name), bytes).unwrap();
+        }
+        fs::write(root.join("empty1"), []).unwrap();
+        fs::write(root.join("empty2"), []).unwrap();
+        fs::hard_link(root.join("a/one.bin"), root.join("link.bin")).unwrap();
+        let date = |name: &str, secs| fs::File::options().write(true).open(root.join(name)).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        date("a/one.bin", 1000);
+        date("b/copy.bin", 1000);
+        date("c/one.bin", 2000);
+
+        let paths = |(groups, errors): (Vec<Vec<LargeFile>>, u64)| {
+            assert_eq!(errors, 0);
+            groups.into_iter().map(|g| g.into_iter().map(|f| f.path.strip_prefix(&root).unwrap().to_path_buf()).collect()).collect::<Vec<Vec<PathBuf>>>()
+        };
+        let progress = Progress::default();
+        let any = paths(duplicates(&root, false, false, &progress));
+        let same_name = paths(duplicates(&root, true, false, &Progress::default()));
+        let same_date = paths(duplicates(&root, false, true, &Progress::default()));
+        let stopped = Progress::default();
+        stopped.cancel.store(true, Ordering::Relaxed);
+        let (cancelled, _) = duplicates(&root, false, false, &stopped);
+        fs::remove_dir_all(&root).unwrap();
+
+        // Last step: a, b, c and other read in full (diff told apart by its signature).
+        let (status, step) = progress.status();
+        assert!(status.starts_with("4/4 reading whole files"), "{status}");
+        assert_eq!(step, Some((4 * 10_000, 4 * 10_000)));
+        assert!(cancelled.is_empty(), "a cancelled search reads nothing");
+
+        let p = |list: &[&str]| vec![list.iter().map(PathBuf::from).collect::<Vec<_>>()];
+        assert_eq!(any, p(&["a/one.bin", "b/copy.bin", "c/one.bin"]), "link.bin is a.bin itself, other/diff/empty differ");
+        assert_eq!(same_name, p(&["a/one.bin", "c/one.bin"]));
+        assert_eq!(same_date, p(&["a/one.bin", "b/copy.bin"]));
+    }
+
+    #[test]
+    fn only_files_longer_than_the_signature_are_read_whole() {
+        let root = env::temp_dir().join(format!("treespace-signature-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let short = vec![1u8; 2 * SIGNATURE_BLOCK as usize];
+        let mut other = short.clone();
+        other[SIGNATURE_BLOCK as usize] = 0; // first byte of the second block
+        let long = vec![1u8; short.len() + 1];
+        let mut middle = long.clone();
+        middle[SIGNATURE_BLOCK as usize] = 0; // the one byte between the two blocks
+        for (name, bytes) in [("short1", &short), ("short2", &short), ("short3", &other), ("long1", &long), ("long2", &middle)] {
+            fs::write(root.join(name), bytes).unwrap();
+        }
+
+        let progress = Progress::default();
+        let (groups, errors) = duplicates(&root, false, false, &progress);
+        fs::remove_dir_all(&root).unwrap();
+
+        let names: Vec<Vec<_>> = groups.iter().map(|g| g.iter().map(|f| f.path.strip_prefix(&root).unwrap().to_str().unwrap()).collect()).collect();
+        assert_eq!((names, errors), (vec![vec!["short1", "short2"]], 0));
+        let read = 2 * long.len() as u64;
+        assert_eq!(progress.status().1, Some((read, read)), "whole files read: long1 and long2 only");
     }
 
     #[test]
