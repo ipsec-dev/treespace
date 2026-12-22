@@ -34,19 +34,20 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
-        run: tar -czf treespace-linux-x86_64.tar.gz -C target/release treespace treespace-gui
-
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Compress-Archive -Path target/release/treespace.exe, target/release/treespace-gui.exe -DestinationPath treespace-windows-x86_64.zip
+      - name: Package
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/treespace.exe "treespace-$version-windows-x86_64.exe"
+          else
+            cp target/release/treespace "treespace-$version-linux-x86_64"
+          fi
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: treespace-${{ runner.os }}
-          path: treespace-*-x86_64.*
+          path: treespace-*-x86_64*
           if-no-files-found: error
 
   release:
@@ -63,7 +64,5 @@ jobs:
 
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          files: |
-            treespace-linux-x86_64.tar.gz
-            treespace-windows-x86_64.zip
+          files: treespace-*-x86_64*
           generate_release_notes: true
